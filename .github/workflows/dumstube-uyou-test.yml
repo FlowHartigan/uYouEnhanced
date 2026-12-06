@@ -1,0 +1,80 @@
+name: Build DumsTube with uYouEnhanced
+on:
+  push:
+    branches: [test/dumstube-uyou]
+    paths: ['.github/workflows/dumstube-uyou-test.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dumstube-uyou-test
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Test logo selection and build arm64 module
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror tweaks/dumstube/test_logo_match.c -o "$RUNNER_TEMP/test_logo_match"
+          "$RUNNER_TEMP/test_logo_match"
+          bash tweaks/dumstube/build.sh
+
+      - name: Download the documented upstream uYouEnhanced test input
+        run: |
+          curl --fail --show-error --silent --location --retry 2 --max-time 240 \
+            'https://archive.org/download/YouTubeRebornPlus_19.10.5-4.2.6/yt-uYE-21204-305.ipa' \
+            --output upstream.ipa
+          test "$(wc -c < upstream.ipa | tr -d '[:space:]')" = '154391978'
+          printf '%s  upstream.ipa\n' '66e99025b32d90c94ad166f2fd8aecfa08058026' | shasum -a 1 -c -
+
+      - name: Set up the IPA packager
+        run: |
+          python3 -m venv "$RUNNER_TEMP/cyan"
+          "$RUNNER_TEMP/cyan/bin/pip" install 'https://github.com/asdfzxcvbn/pyzule-rw/archive/740d3716dcd98c20c000f12cdb88f1f0b2a533a4.zip'
+
+      - name: Assemble separate SideStore test IPA
+        run: |
+          "$RUNNER_TEMP/cyan/bin/cyan" -i upstream.ipa -o DumsTube-uYouEnhanced-Test.ipa \
+            -uwef DumsTubeLogo.dylib -n 'DumsTube Test' -b com.dumstube.uyou.test
+
+      - name: Verify the output before saving it
+        run: |
+          python3 - <<'PY'
+          import plistlib
+          import re
+          import zipfile
+          with zipfile.ZipFile("DumsTube-uYouEnhanced-Test.ipa") as z:
+              files = z.namelist()
+              plist, = [name for name in files if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", name)]
+              app = plist.removesuffix("/Info.plist") + "/"
+              info = plistlib.loads(z.read(plist))
+              assert info["CFBundleIdentifier"] == "com.dumstube.uyou.test", info["CFBundleIdentifier"]
+              assert info["CFBundleShortVersionString"] == "21.20.4", info["CFBundleShortVersionString"]
+              assert app + "DumsTubeLogo.dylib" in files or app + "Frameworks/DumsTubeLogo.dylib" in files
+              modules = sorted(name for name in files if name.startswith(app) and re.search(r"/[^/]*uyou[^/]*\.dylib$", name, re.I))
+              assert modules, "No uYou library in the packaged app"
+              assert all(not re.search(r"/(?:ytlite|ytplus|youtubeplus)\.dylib$", name, re.I) for name in files)
+              print("Verified: isolated bundle ID, YouTube 21.20.4, DumsTube logo and uYou:", modules)
+          PY
+          shasum -a 256 DumsTube-uYouEnhanced-Test.ipa > DumsTube-uYouEnhanced-Test.sha256
+
+      - name: Save as an unpublished draft
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: dumstube-uyou-test-${{ github.run_id }}
+          name: DumsTube uYou test ${{ github.run_id }}
+          target_commitish: ${{ github.sha }}
+          draft: true
+          fail_on_unmatched_files: true
+          files: |
+            DumsTube-uYouEnhanced-Test.ipa
+            DumsTube-uYouEnhanced-Test.sha256
