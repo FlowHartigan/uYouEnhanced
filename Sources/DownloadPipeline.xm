@@ -918,8 +918,8 @@ static NSString *UYTURLItag(NSURL *url) {
     return nil;
 }
 
-// Map a failing media URL back to its video so a googlevideo 403/zero-byte
-// response can invalidate the cached URL and trigger exactly one re-resolve.
+// Map a transient media failure back to the corresponding download.
+// Authorization refusals must not trigger a new lookup.
 static NSString *UYTVideoIDForMediaURL(NSURL *url) {
     if (!url.absoluteString.length) return nil;
     UYTEnsureResolvedStoreLock();
@@ -964,10 +964,13 @@ static void UYTClearResolvedURLsForVideo(NSString *vid) {
                             UYTURLItag(url), (long)status,
                             (long)(error ? error.code : 0),
                             error.localizedDescription ?: @"no NSError", got, expected);
-                // #1024: a media-host 403/0-byte response invalidates the
-                // resolved URL. Drop it and re-resolve once per cooldown window
-                // instead of letting uYou report a false "Completed".
-                NSString *vid = UYTVideoIDForMediaURL(url);
+                // Only transient failures are eligible for the existing cache
+                // refresh. This is not a replay of the failed download task.
+                BOOL transient = status == 408 || status == 500 || status == 502 ||
+                                 status == 503 || status == 504 ||
+                    (status < 400 && [error.domain isEqualToString:NSURLErrorDomain] &&
+                     (error.code == NSURLErrorTimedOut || error.code == NSURLErrorNetworkConnectionLost));
+                NSString *vid = transient ? UYTVideoIDForMediaURL(url) : nil;
                 if (vid.length) {
                     static NSMutableDictionary<NSString *, NSDate *> *lastFailure;
                     static dispatch_once_t onceToken;

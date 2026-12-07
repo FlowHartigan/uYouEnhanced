@@ -1,0 +1,16 @@
+name: Local media tests
+on:
+  push:
+    branches:
+      - fix/dumstube-1-2-local-media
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: command -v ffmpeg >/dev/null || brew install ffmpeg
+      - run: bash Tests/local-media.sh

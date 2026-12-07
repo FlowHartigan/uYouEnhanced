@@ -77,6 +77,18 @@ static BOOL UYTDownloadsDBInsertAtPath(NSString *dbPath,
     }
 
     BOOL ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    if (ok && sqlite3_changes(db) == 0) {
+        sqlite3_stmt *existing = NULL;
+        ok = sqlite3_prepare_v2(db, "SELECT 1 FROM downloads WHERE id = ? AND videoID = ? AND path = ?",
+                               -1, &existing, NULL) == SQLITE_OK;
+        if (ok) {
+            sqlite3_bind_text(existing, 1, [values[0] UTF8String], -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(existing, 2, [videoID UTF8String], -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(existing, 3, [path UTF8String], -1, SQLITE_TRANSIENT);
+            ok = sqlite3_step(existing) == SQLITE_ROW;
+        }
+        sqlite3_finalize(existing);
+    }
     if (!ok) UYTDebugErr(@"[UYTPipeline] uyoudb.sqlite insert failed for %@ at %@: %s", videoID, dbPath, sqlite3_errmsg(db));
     else UYTDebugInfo(@"[UYTPipeline] uyoudb.sqlite insert OK for %@ at %@ -> %@", videoID, dbPath, path);
 
