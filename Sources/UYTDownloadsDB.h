@@ -18,6 +18,10 @@ BOOL UYTDownloadsDBInsertCompleted(NSString *rowID,
                                    NSString *type,
                                    NSString *path);
 
+// Repairs only the legacy DumsTube rows whose MP4 is still present.
+NSUInteger UYTDownloadsDBRepairLegacyMuxedPathsAt(NSString *dbPath, NSString *downloadsDirectory);
+void UYTDownloadsDBRepairLegacyMuxedPaths(void);
+
 #ifdef __cplusplus
 }
 #endif

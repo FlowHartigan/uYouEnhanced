@@ -1,0 +1,19 @@
+name: Local media tests
+on:
+  push:
+    branches:
+      - fix/dumstube-1-2-local-media
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  media:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: command -v ffmpeg >/dev/null || brew install ffmpeg
+      - run: bash Tests/local-media.sh
+      - run: |
+          xcrun clang++ -fobjc-arc -I Sources -x objective-c++ -framework Foundation -lsqlite3 Sources/UYTDownloadsDB.xm Tests/UYTDownloadsDBTest.mm -o "$RUNNER_TEMP/uyt-db-test"
+          "$RUNNER_TEMP/uyt-db-test"

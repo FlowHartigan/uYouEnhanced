@@ -23,6 +23,10 @@
 - (void)setRemoteURL:(NSURL *)url;
 @end
 
+// Defined in uYouPatches.xm; succeeds only after validation and registration.
+extern BOOL UYTFinishLocalMuxedDownload(id item);
+static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
+
 static NSString * const UYTInnertubeURL = @"https://www.youtube.com/youtubei/v1/player?key=AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc";
 static NSString * const UYTFallbackAppVersion = @"20.10.4"; // never reuse as an ANDROID clientVersion (HTTP 400 -> -1002, #1010)
 
@@ -918,8 +922,8 @@ static NSString *UYTURLItag(NSURL *url) {
     return nil;
 }
 
-// Map a failing media URL back to its video so a googlevideo 403/zero-byte
-// response can invalidate the cached URL and trigger exactly one re-resolve.
+// Map a transient media failure back to the corresponding download.
+// Authorization refusals must not trigger a new lookup.
 static NSString *UYTVideoIDForMediaURL(NSURL *url) {
     if (!url.absoluteString.length) return nil;
     UYTEnsureResolvedStoreLock();
@@ -964,10 +968,13 @@ static void UYTClearResolvedURLsForVideo(NSString *vid) {
                             UYTURLItag(url), (long)status,
                             (long)(error ? error.code : 0),
                             error.localizedDescription ?: @"no NSError", got, expected);
-                // #1024: a media-host 403/0-byte response invalidates the
-                // resolved URL. Drop it and re-resolve once per cooldown window
-                // instead of letting uYou report a false "Completed".
-                NSString *vid = UYTVideoIDForMediaURL(url);
+                // Only transient failures are eligible for the existing cache
+                // refresh. This is not a replay of the failed download task.
+                BOOL transient = status == 408 || status == 500 || status == 502 ||
+                                 status == 503 || status == 504 ||
+                    (status < 400 && [error.domain isEqualToString:NSURLErrorDomain] &&
+                     (error.code == NSURLErrorTimedOut || error.code == NSURLErrorNetworkConnectionLost));
+                NSString *vid = transient ? UYTVideoIDForMediaURL(url) : nil;
                 if (vid.length) {
                     static NSMutableDictionary<NSString *, NSDate *> *lastFailure;
                     static dispatch_once_t onceToken;
@@ -1000,6 +1007,11 @@ static void UYTClearResolvedURLsForVideo(NSString *vid) {
 - (void)startDownloadWithDownloadItem:(id)item {
     @try {
         id ui = [item valueForKey:@"uYouItem"];
+        if ([objc_getAssociatedObject(item, UYTDownloadItemAudioLegKey) boolValue] &&
+            !UYTIsAudioOnly([item valueForKey:@"videoID"]) && UYTFinishLocalMuxedDownload(item)) {
+            UYTDebugInfo(@"[UYTPipeline] skipped redundant audio request: local MP4 already complete");
+            return;
+        }
         UYTDebugInfo(@"[UYTPipeline] startDownload file=%@ cached=%@ uYou.tmpAudio=%@ uYou.tmpVideo=%@",
                      [item valueForKey:@"filePath"], [item valueForKey:@"cachedPath"],
                      ui ? [ui valueForKey:@"tmpAudioPath"] : nil,
@@ -1016,7 +1028,6 @@ static void UYTClearResolvedURLsForVideo(NSString *vid) {
 // Record which leg this item is so setRemoteURL: routes the audio leg to the
 // AUDIO stream and the video leg to the muxed/video stream (otherwise the audio
 // file gets the whole video and -map 0:a:0 matches no streams).
-static void *UYTDownloadItemAudioLegKey = &UYTDownloadItemAudioLegKey;
 
 - (id)initWithVideoID:(id)videoID
              uYouItem:(id)uYouItem
