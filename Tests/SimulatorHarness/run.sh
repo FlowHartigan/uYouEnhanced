@@ -10,7 +10,7 @@ trap 'rm -rf "$work"' EXIT
 cp -R "$root/Tests/SimulatorHarness/." "$work/"
 mkdir -p "$work/Shared" "$work/Fixtures"
 cp "$root/Sources/UYTDownloadsDB.xm" "$work/Shared/UYTDownloadsDB.mm"
-cp "$root/Sources/"{UYTDownloadsDB.h,UYTLocalMedia.h,UYTLocalMedia.m,UYTLog.h} "$work/Shared/"
+cp "$root/Sources/"{UYTDownloadsDB.h,UYTLocalMedia.h,UYTLocalMedia.m,UYTLog.h,UYTPlaybackArtwork.h,UYTPlaybackArtwork.m} "$work/Shared/"
 ffmpeg -v error -f lavfi -i color=c=blue:s=128x72:r=24:d=7 \
   -f lavfi -i sine=frequency=440:duration=7 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest "$work/Fixtures/fixture.mp4"
 [[ "$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 "$work/Fixtures/fixture.mp4" | paste -sd ',' -)" == 'video,audio' ]]

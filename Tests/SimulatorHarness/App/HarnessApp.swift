@@ -139,6 +139,11 @@ private struct DownloadsScreen: View {
     private func open(_ item: FixtureRow) {
         do {
             guard let url = try store?.mediaURL(for: item) else { throw FixtureError.fileInvalid }
+            if let mode = store?.mode, ["no-artwork", "has-artwork"].contains(mode),
+               !UYTTestLegacyArtwork(mode == "has-artwork") {
+                status = "Artwork initialization failed"
+                return
+            }
             selectedURL = url
             let engine = AVPlayer(url: url)
             player = engine

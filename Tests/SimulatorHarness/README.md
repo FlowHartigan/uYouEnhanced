@@ -24,3 +24,7 @@ run is a prerequisite for handing off another IPA, not proof that the original
 on-device crash is fixed. The system Files share destination and the exact
 crash from the installed app still require a real iPhone; obtain its .ips
 report and add a focused regression when the stack trace identifies a cause.
+
+The artwork regression feeds the shared fallback into the same MediaPlayer legacy
+artwork initializer with absent and present thumbnails, and checks that playback
+still advances. The hook into uYou's real metadata code is not loaded in this app.

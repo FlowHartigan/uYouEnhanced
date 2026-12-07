@@ -4,6 +4,7 @@
 #import "DownloadPipeline.h"
 #import "UYTDownloadsDB.h"
 #import "UYTLocalMedia.h"
+#import "UYTPlaybackArtwork.h"
 #import <AVFoundation/AVFoundation.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -94,8 +95,26 @@ BOOL uYouIsSideStore() {
 }
 %end
 
-// Prevent uYou player bar from showing when not playing downloaded media
+// uYou supplies currentArtwork to MPMediaItemArtwork's legacy initializer.
+// A downloaded entry without a thumbnail can otherwise throw on Now Playing.
+static __thread unsigned UYTNowPlayingMetadataDepth = 0;
+
 %hook PlayerManager
+- (void)setMetadataForIndex:(int)index {
+    UYTNowPlayingMetadataDepth++;
+    @try {
+        %orig(index);
+    } @finally {
+        UYTNowPlayingMetadataDepth--;
+    }
+}
+
+- (UIImage *)currentArtwork {
+    UIImage *image = %orig;
+    return UYTNowPlayingMetadataDepth > 0 ? UYTArtworkForNowPlayingImage(image) : image;
+}
+
+// Prevent uYou player bar from showing when not playing downloaded media
 - (void)pause {
     if (isnan([self progress]))
         return;

@@ -25,6 +25,18 @@ final class PlaybackTests: XCTestCase {
         assertStatus("Playback advancing", in: app, timeout: 15)
     }
 
+    func testMissingArtworkDoesNotPreventPlaybackOrExport() {
+        let app = launch("no-artwork")
+        assertStatus("Playback advancing", in: app, timeout: 15)
+        app.buttons["export-file"].tap()
+        assertStatus("Export verified", in: app, timeout: 10)
+    }
+
+    func testExistingArtworkStillAllowsPlayback() {
+        let app = launch("has-artwork")
+        assertStatus("Playback advancing", in: app, timeout: 15)
+    }
+
     func testUnrepairedLegacyMetadataCannotOpen() {
         assertRejected("legacy-unrepaired")
     }

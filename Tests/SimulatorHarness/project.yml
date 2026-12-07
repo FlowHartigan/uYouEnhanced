@@ -11,6 +11,8 @@ targets:
   PlaybackHarness:
     type: application
     platform: iOS
+    dependencies:
+      - sdk: MediaPlayer.framework
     sources:
       - path: App
       - path: Shared
