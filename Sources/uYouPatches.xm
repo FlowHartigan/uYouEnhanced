@@ -6,6 +6,7 @@
 #import "UYTLocalMedia.h"
 #import <AVFoundation/AVFoundation.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 
 // ---------------------------------------------------------------------------
 // UYTLog compat
@@ -357,12 +358,14 @@ static void UYTReportMediaFailure(id item, NSString *message) {
     });
 }
 
-static BOOL UYTFinishLocalMuxedDownload(id item) {
+BOOL UYTFinishLocalMuxedDownload(id item) {
     @try {
         uYouItem *ui = [item valueForKey:@"uYouItem"];
         NSString *destination = [ui filePath];
         if (![[destination.pathExtension lowercaseString] isEqualToString:@"mp4"]) return NO;
         @synchronized (ui) {
+            static char completionKey;
+            if ([objc_getAssociatedObject(ui, &completionKey) boolValue]) return YES;
             NSFileManager *fm = [NSFileManager defaultManager];
             // Only inspect files belonging to this item. Never pick up an earlier
             // attempt for the same video from a global cache.
@@ -390,6 +393,7 @@ static BOOL UYTFinishLocalMuxedDownload(id item) {
                     UYTPatchWarn(@"[uYouPatches] muxed file could not be registered");
                     return NO;
                 }
+                objc_setAssociatedObject(ui, &completionKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     DownloadsManager *manager = [%c(DownloadsManager) sharedInstance];
                     if ([manager respondsToSelector:@selector(reloadDownloadedVC)]) [manager reloadDownloadedVC];
