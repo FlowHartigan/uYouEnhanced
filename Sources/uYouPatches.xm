@@ -270,6 +270,13 @@ static void refreshUYouAppearance() {
 
 %group gYouDownloadFixes
 
+%hook DownloadedVC
+- (void)loadDownloaded {
+    UYTDownloadsDBRepairLegacyMuxedPaths();
+    %orig;
+}
+%end
+
 // --- Background Download Session Support (#70, #159) ---
 %hook DownloadsManager
 - (void)setupURLSessionConfiguration {
@@ -389,7 +396,7 @@ BOOL UYTFinishLocalMuxedDownload(id item) {
                 unsigned long long size = [[fm attributesOfItemAtPath:destination error:nil] fileSize];
                 NSString *rowID = [NSString stringWithFormat:@"muxed:%@:%@", ui.videoID ?: @"", destination.lastPathComponent];
                 if (!size || !UYTDownloadsDBInsertCompleted(rowID, ui.videoID, ui.title, ui.channel, nil,
-                    ui.qualityLabel, ui.typeAndQuality, size, duration, @"0", destination)) {
+                    ui.qualityLabel, ui.typeAndQuality, size, duration, @"1", destination)) {
                     UYTPatchWarn(@"[uYouPatches] muxed file could not be registered");
                     return NO;
                 }
