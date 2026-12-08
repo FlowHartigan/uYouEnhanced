@@ -1,0 +1,382 @@
+name: Build and verify HartzTube
+on:
+  push:
+    branches: [hartztube]
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wordmark:
+    name: Verify HartzTube after relaunch
+    runs-on: macos-26-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Test installed app name and localized overrides
+        run: python3 -m unittest discover -s HartzTube/Branding -p test_app_name.py -v
+      - name: Test asset identity
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror HartzTube/Branding/test_logo_match.c -o "$RUNNER_TEMP/test_logo_match"
+          "$RUNNER_TEMP/test_logo_match"
+      - name: Link the logo module for an iPhone device
+        run: bash HartzTube/Branding/build.sh "$RUNNER_TEMP/DumsTubeLogo.dylib"
+      - name: Confirm that the unnamed title regresses with the earlier module
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HARTZTUBE_TEST_ONLY: WordmarkHarnessTests/WordmarkTests/testAnonymousNativeTitleOnRelaunchAndRefresh
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          export HARTZTUBE_REFERENCE_LOGO="$PWD/HartzTube/Branding/Simulator/Fixtures/HomeLogoFirstLaunchOnly.m"
+          if bash HartzTube/Branding/Simulator/run.sh "$RUNNER_TEMP/wordmark-results/old"; then
+            echo "::error::The regression test unexpectedly passed with the previous code"
+            exit 1
+          fi
+          grep -F 'Native title was not replaced after the second launch' "$RUNNER_TEMP/wordmark-results/old/xcodebuild.log"
+          echo "Regression reproduced with the earlier title handling: correct on first launch, lost on second"
+      - name: Test relaunch and host logo refresh on iPhone simulator
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          bash HartzTube/Branding/Simulator/run.sh "$RUNNER_TEMP/wordmark-results"
+      - name: Keep the simulator report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hartztube-simulator-results
+          path: ${{ runner.temp }}/wordmark-results
+          if-no-files-found: warn
+  build:
+    needs: wordmark
+    name: Assemble HartzTube IPA
+    if: github.repository == 'FlowHartigan/uYouEnhanced' && github.ref == 'refs/heads/hartztube'
+    timeout-minutes: 120
+    runs-on: macos-26-intel
+    permissions:
+      contents: write
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+
+    steps:
+      - name: Check out this exact uYouEnhanced revision and its submodules
+        uses: actions/checkout@v7
+        with:
+          path: main
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Read and verify the build input from this repository
+        id: prepare_youtube
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          asset_id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | select(.draft and .name == "Build input - YouTube 21.44.4") | .assets[] | select(.name == "YouTube_21.44.4_ios_decrypted.ipa") | .id')"
+          if [[ ! "$asset_id" =~ ^[0-9]+$ ]]; then
+            echo "::error::Missing or ambiguous verified input IPA. Add exactly one matching asset to the draft specified in HartzTube/README.md in this repository."
+            exit 1
+          fi
+          gh api -H 'Accept: application/octet-stream' \
+            "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > main/YouTube.zip
+          printf '%s  main/YouTube.zip\n' 'f2cdf5b0d9dd44c4b6c76f757b59fbafe8949400055dd44aa8dcced94dcd0a94' | shasum -a 256 -c -
+          cd main
+          unzip -q YouTube.zip
+          youtube_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Payload/YouTube.app/Info.plist)"
+          test "$youtube_version" = '21.44.4'
+          echo "YT_VERSION=$youtube_version" >> "$GITHUB_ENV"
+          echo "youtube_version=$youtube_version" >> "$GITHUB_OUTPUT"
+
+      - name: Verify native download metadata migration
+        working-directory: main
+        run: |
+          xcrun clang++ -fobjc-arc -I Sources -x objective-c++ -framework Foundation -lsqlite3 Sources/UYTDownloadsDB.xm Tests/UYTDownloadsDBTest.mm -o "$RUNNER_TEMP/uyt-db-test"
+          "$RUNNER_TEMP/uyt-db-test"
+
+      - name: Build the HartzTube wordmark
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror main/HartzTube/Branding/test_logo_match.c -o "$RUNNER_TEMP/test_logo_match"
+          "$RUNNER_TEMP/test_logo_match"
+          bash main/HartzTube/Branding/build.sh
+
+      - name: Install Dependencies
+        run: |
+          brew install ldid dpkg make wget unzip jq pipx meson ninja gnu-sed autoconf automake libtool pkgconf pngquant
+
+      - name: Set PATH
+        run: echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
+
+      - name: Setup Theos
+        uses: actions/checkout@v7
+        with:
+          repository: theos/theos
+          ref: master
+          path: theos
+          submodules: recursive
+
+      - name: SDK Caching
+        id: SDK
+        uses: actions/cache@v6
+        with:
+          path: theos/sdks/
+          key: iOS-26.5-SDK
+
+      - name: Download iOS SDK
+        if: steps.SDK.outputs.cache-hit != 'true'
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/aricloverALT/sdks/ sdks
+          cd sdks
+          git sparse-checkout set --no-cone iPhoneOS26.5.sdk
+          git checkout --quiet
+          mv *.sdk $THEOS/sdks
+        env:
+          THEOS: ${{ github.workspace }}/theos
+
+      - name: Setup Theos Jailed
+        uses: actions/checkout@v7
+        with:
+          repository: qnblackcat/theos-jailed
+          ref: master
+          path: theos-jailed
+
+      - name: Install Theos Jailed
+        run: ./theos-jailed/install
+        env:
+          THEOS: ${{ github.workspace }}/theos
+
+      - name: Fix Theos broken pipe issue
+        run: |
+          find $THEOS -name "*.sh" -type f | while read -r SCRIPT; do
+            if grep -q '| head' "$SCRIPT" 2>/dev/null; then
+              sed -i '' 's/| head/2>\/dev\/null | head/g' "$SCRIPT" 2>/dev/null || true
+              echo "Patched: $SCRIPT"
+            fi
+          done
+          find $THEOS -name "*.mk" -type f | while read -r MK; do
+            if grep -q '| head' "$MK" 2>/dev/null; then
+              sed -i '' 's/| head/2>\/dev\/null | head/g' "$MK" 2>/dev/null || true
+              echo "Patched: $MK"
+            fi
+          done
+          echo "Broken pipe fixes applied"
+
+      - name: Install cyan and tbd
+        run: |
+          pipx install https://github.com/asdfzxcvbn/pyzule-rw/archive/740d3716dcd98c20c000f12cdb88f1f0b2a533a4.zip
+          wget --quiet "https://github.com/inoahdev/tbd/releases/download/2.2/tbd-mac" -O /usr/local/bin/tbd
+          chmod +x /usr/local/bin/tbd
+
+      - name: Restore FFmpegKit cache
+        id: ffmpeg_cache
+        uses: actions/cache/restore@v6
+        with:
+          path: main/modules/ffmpeg
+          key: ffmpegkit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('main/tools/fetch-ffmpegkit.sh') }}
+
+      - name: Build FFmpegKit from source
+        if: ${{ steps.ffmpeg_cache.outputs.cache-hit != 'true' }}
+        run: |
+          cd main
+          bash tools/fetch-ffmpegkit.sh
+
+      - name: Save FFmpegKit cache
+        if: ${{ steps.ffmpeg_cache.outputs.cache-hit != 'true' && hashFiles('main/modules/ffmpeg/**') != '' }}
+        uses: actions/cache/save@v6
+        with:
+          path: main/modules/ffmpeg
+          key: ${{ steps.ffmpeg_cache.outputs.cache-primary-key }}
+
+      - name: Fix compiling & Build Package
+        id: build_package
+        run: |
+          cd main
+          sed -i '' "s/^BUNDLE_ID .*/BUNDLE_ID = com.dumstube.uyou.test/" Makefile || echo "BUNDLE_ID = com.dumstube.uyou.test" >> Makefile
+          sed -i '' "s/^DISPLAY_NAME .*/DISPLAY_NAME = HartzTube/" Makefile || echo "DISPLAY_NAME = HartzTube" >> Makefile
+          sed -i '' "s/^export TARGET .*/export TARGET = iphone:clang:26.5:15.0/" Makefile || echo "export TARGET = iphone:clang:26.5:15.0" >> Makefile
+          make package THEOS_PACKAGE_SCHEME=rootless IPA=Payload/YouTube.app FINALPACKAGE=1 YTUHD_ENABLED=0 SPONSORBLOCK_ENABLED=0
+          echo "package=$(ls -t packages | head -n1)" >> $GITHUB_OUTPUT
+
+        env:
+          THEOS: ${{ github.workspace }}/theos
+          UYOU_BASE_VERSION: "3.0.4"
+          UYOU_VERSION: 3.0.6
+
+      - name: Clone Open in YouTube (Safari Extension)
+        run: |
+          git clone --quiet -n --depth=1 --filter=tree:0 https://github.com/BillyCurtis/OpenYouTubeSafariExtension.git OpenYouTubeSafariExtension
+          cd OpenYouTubeSafariExtension
+          git sparse-checkout set --no-cone OpenYouTubeSafariExtension.appex
+          git checkout --quiet
+          mv *.appex ..
+
+      - name: Inject Tweaks Into IPA
+        run: |
+          IPA_IN="main/packages/${{ steps.build_package.outputs.package }}"
+          OUTNAME="uYouEnhanced_${{ env.YT_VERSION }}_v3.0.6.ipa"
+          tweaks="DumsTubeLogo.dylib OpenYouTubeSafariExtension.appex"
+          for f in main/packages/*.deb; do
+            [ -f "$f" ] && tweaks="$tweaks $f"
+          done
+          cyan -i "$IPA_IN" -o "$OUTNAME" -uwef $tweaks -n "HartzTube" -b com.dumstube.uyou.test
+
+      - name: Strip Unresignable Extensions From Final IPA
+        id: strip_ipa
+        run: |
+          set -euo pipefail
+
+          OUTNAME="uYouEnhanced_${{ env.YT_VERSION }}_v3.0.6.ipa"
+          if [ ! -f "$OUTNAME" ]; then
+            OUTNAME="$(basename "$(find . -maxdepth 3 -name 'uYouEnhanced_*.ipa' -print -quit)")"
+          fi
+          echo "Final IPA: $OUTNAME"
+
+          echo "--- .appex bundles contained in final IPA ---"
+          unzip -Z1 "$OUTNAME" | grep '\.appex/' | sed 's|^\(.*\.appex\)/.*|\1|' | sort -u | tee appex_list.txt || true
+
+          BAD="$(grep -v '/PlugIns/' appex_list.txt || true)"
+          if [ -n "$BAD" ]; then
+            echo "Removing unresignable extensions:"
+            printf '%s\n' "$BAD"
+            printf '%s\n' "$BAD" | while IFS= read -r d; do
+              zip -q -d "$OUTNAME" "${d}/*" || true
+            done
+          else
+            echo "All extensions are under PlugIns/ - OK for SideStore."
+          fi
+          SC_INFO_MATCHES="$(unzip -Z1 "$OUTNAME" | grep '/SC_Info/' || true)"
+          if [ -n "$SC_INFO_MATCHES" ]; then
+            echo "Removing files under SC_Info/ - OK for AltStore.:"
+            printf '%s\n' "$SC_INFO_MATCHES"
+            zip -q -d "$OUTNAME" "Payload/*/SC_Info/*" "Payload/*/SC_Info" || true
+          fi
+          mkdir -p main/packages
+          cp -f "$OUTNAME" "main/packages/$OUTNAME"
+          find main/packages -maxdepth 1 -name "*.ipa" ! -name "$OUTNAME" -delete || true
+          echo "Final SideStore-compatible IPA: main/packages/$OUTNAME"
+          echo "final_ipa=$OUTNAME" >> "$GITHUB_OUTPUT"
+
+      - name: Register Alternate App Icons
+        run: |
+          set -euo pipefail
+          IPA="main/packages/${{ steps.strip_ipa.outputs.final_ipa }}"
+          rm -rf iconwork && mkdir -p iconwork/icons && cd iconwork
+          unzip -q "../$IPA" "Payload/YouTube.app/Info.plist"
+          PLIST="Payload/YouTube.app/Info.plist"
+          RAW_ICON_SRC="../main/Localizations/uYouPlus.bundle/AppIcons"
+          ICON_SRC="$RAW_ICON_SRC"
+          PB=/usr/libexec/PlistBuddy
+          BADICONS=0
+          for f in "$ICON_SRC"/*.png; do
+            SPEC="$(sips -g pixelWidth -g pixelHeight -g hasAlpha "$f" 2>/dev/null | awk '/pixelWidth/{w=$2} /pixelHeight/{h=$2} /hasAlpha/{a=$2} END{print w"x"h" alpha="a}')"
+            case "$SPEC" in
+              "1024x1024 alpha=no"*) ;;
+              *) echo "::warning::$(basename "$f") is $SPEC"; BADICONS=1 ;;
+            esac
+          done
+          if [ "$BADICONS" != 0 ]; then
+            echo "::error::app icons must be 1024x1024 opaque PNGs or iOS rejects them with OSStatus -54"
+            exit 1
+          fi
+          # Create intermediate dicts FIRST (PlistBuddy cannot nest-create).
+          for ROOT in CFBundleIcons "CFBundleIcons~ipad"; do
+            $PB -c "Add :$ROOT dict" "$PLIST" 2>/dev/null || true
+            $PB -c "Add :$ROOT:CFBundleAlternateIcons dict" "$PLIST" 2>/dev/null || true
+          done
+          for f in "$ICON_SRC"/*.png; do
+            NAME="$(basename "$f" .png)"
+            cp -f "$f" "Payload/YouTube.app/$NAME.png"
+            for ROOT in CFBundleIcons "CFBundleIcons~ipad"; do
+              $PB -c "Add :$ROOT:CFBundleAlternateIcons:$NAME dict" "$PLIST" 2>/dev/null || true
+              $PB -c "Add :$ROOT:CFBundleAlternateIcons:$NAME:CFBundleIconFiles array" "$PLIST" 2>/dev/null || true
+              $PB -c "Add :$ROOT:CFBundleAlternateIcons:$NAME:CFBundleIconFiles:0 string $NAME" "$PLIST" 2>/dev/null || true
+              # iOS also resolves alternate icons through CFBundleIconName. This
+              # key shipped in the v21.14.4 build where switching worked; it was
+              # dropped alongside the pngquant pass in v21.20.4, after which
+              # setAlternateIconName began failing with OSStatus -54.
+              $PB -c "Add :$ROOT:CFBundleAlternateIcons:$NAME:CFBundleIconName string $NAME" "$PLIST" 2>/dev/null || true
+            done
+            echo "Registered alternate icon: $NAME"
+          done
+          for ROOT in CFBundleIcons "CFBundleIcons~ipad"; do
+            COUNT=$($PB -c "Print :$ROOT:CFBundleAlternateIcons" "$PLIST" 2>/dev/null | grep -c "CFBundleIconName" || true)
+            echo "$ROOT declares $COUNT alternate icons with CFBundleIconName"
+          done
+          $PB -c "Print :CFBundleIcons:CFBundleAlternateIcons" "$PLIST" | head -20
+          zip -q "../$IPA" "$PLIST" Payload/YouTube.app/*.png
+          cd .. && rm -rf iconwork
+          echo "Alternate icons registered into $(basename "$IPA")"
+
+      - name: Set the installed app name in all localizations
+        env:
+          FINAL_IPA: ${{ steps.strip_ipa.outputs.final_ipa }}
+        run: python3 main/HartzTube/Branding/app_name.py "main/packages/$FINAL_IPA"
+
+      - name: Validate version, bundle identifier, app name, and included modules
+        env:
+          FINAL_IPA: ${{ steps.strip_ipa.outputs.final_ipa }}
+        run: |
+          set -euo pipefail
+          cp "main/packages/$FINAL_IPA" 'HartzTube.ipa'
+          python3 main/HartzTube/Branding/app_name.py --verify-only HartzTube.ipa
+          python3 - <<'PY'
+          import plistlib
+          import re
+          import subprocess
+          import tempfile
+          import zipfile
+          with zipfile.ZipFile("HartzTube.ipa") as z:
+              files = z.namelist()
+              plist, = [name for name in files if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", name)]
+              app = plist.removesuffix("/Info.plist") + "/"
+              info = plistlib.loads(z.read(plist))
+              assert info["CFBundleIdentifier"] == "com.dumstube.uyou.test", info["CFBundleIdentifier"]
+              assert info["CFBundleShortVersionString"] == "21.44.4", info["CFBundleShortVersionString"]
+              assert any(p in files for p in (app + "DumsTubeLogo.dylib", app + "Frameworks/DumsTubeLogo.dylib"))
+              assert any(re.search(r"/[^/]*uyou[^/]*\.dylib$", p, re.I) for p in files if p.startswith(app))
+              assert not any(re.search(r"/(?:ytlite|ytplus|youtubeplus)\.dylib$", p, re.I) for p in files)
+              modules = [p for p in files if p.startswith(app) and re.search(r"/[^/]*uyou[^/]*\.dylib$", p, re.I)]
+              assert any(b"skipped redundant audio request: local MP4 already complete" in z.read(p) for p in modules), "PR #3 patch not present in the IPA"
+              assert any(b"repaired %lu legacy MP4 entries" in z.read(p) for p in modules), "MP4 migration not present in the IPA"
+              assert any(b"UYTArtworkForNowPlayingImage" in z.read(p) for p in modules), "Artwork fallback not linked into the IPA"
+              logo_path = next(p for p in (app + "DumsTubeLogo.dylib", app + "Frameworks/DumsTubeLogo.dylib") if p in files)
+              assert b"HartzTube" in z.read(logo_path), "HartzTube wordmark not present in the IPA"
+              with tempfile.TemporaryDirectory() as work:
+                  from pathlib import Path
+                  candidates = [app + info["CFBundleExecutable"], app + "Frameworks/Module_Framework.framework/Module_Framework"]
+                  linked = False
+                  host_has_header = False
+                  host_has_custom_title = False
+                  for binary in [p for p in candidates if p in files]:
+                      entry = Path(work) / binary.rsplit("/", 1)[-1]
+                      data = z.read(binary)
+                      host_has_header |= b"YTHeaderView\x00" in data
+                      host_has_custom_title |= b"setCustomTitleView:\x00" in data
+                      entry.write_bytes(data)
+                      loads = subprocess.check_output(["xcrun", "otool", "-arch", "arm64", "-L", str(entry)], text=True)
+                      linked |= bool(re.search(r"/DumsTubeLogo\.dylib\s+\(", loads))
+                  assert linked, "The HartzTube module is packaged, but no app executable references it"
+                  assert host_has_header and host_has_custom_title, "The host is missing the header class or custom title selector"
+                  print("HartzTube module referenced by the device executable")
+                  print("Host binary contains YTHeaderView and setCustomTitleView:")
+              print("HartzTube wordmark and uYou verified on YouTube", info["CFBundleShortVersionString"])
+          PY
+          shasum -a 256 HartzTube.ipa > HartzTube.sha256
+
+      - name: Save as an unpublished draft
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: hartztube-wordmark-${{ github.run_id }}
+          name: HartzTube Test ${{ github.run_id }}
+          draft: true
+          fail_on_unmatched_files: true
+          files: |
+            HartzTube.ipa
+            HartzTube.sha256
